@@ -440,6 +440,18 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
         .frame(width: 320, height: 400)
     }
 
+    private enum GapPhase {
+        case closed
+        case open
+        case closing(UUID)
+    }
+
+    private enum PullGesture {
+        case idle
+        case liveScroll
+        case mouse
+    }
+
     // The coordinator intentionally keeps the complete AppKit lifecycle and gesture
     // state machine together so every mutation is restored by one disconnect path.
     // swiftlint:disable type_body_length
@@ -571,12 +583,6 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             /// disconnect or reconnection.
             private var connectionGeneration = 0
             private var overscroll: CGFloat = 0
-            private enum GapPhase {
-                case closed
-                case open
-                case closing(UUID)
-            }
-
             private var gapPhase = GapPhase.closed
             var gapOpen: Bool {
                 if case .open = gapPhase { return true }
@@ -600,12 +606,6 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             /// drag. (The release *decision* is made on the instantaneous value, so that
             /// deliberately dragging back to the top cancels the gesture.)
             private var peakOverscroll: CGFloat = 0
-            private enum PullGesture {
-                case idle
-                case liveScroll
-                case mouse
-            }
-
             private var gesture = PullGesture.idle
             private var mouseUpMonitor: Any?
 
