@@ -440,6 +440,18 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
         .frame(width: 320, height: 400)
     }
 
+    private enum GapPhase {
+        case closed
+        case open
+        case closing(UUID)
+    }
+
+    private enum PullGesture {
+        case idle
+        case liveScroll
+        case mouse
+    }
+
     // The coordinator intentionally keeps the complete AppKit lifecycle and gesture
     // state machine together so every mutation is restored by one disconnect path.
     // swiftlint:disable type_body_length
@@ -571,13 +583,17 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             /// disconnect or reconnection.
             private var connectionGeneration = 0
             private var overscroll: CGFloat = 0
-            /// Whether the top gap is currently held open by an added content inset.
-            private(set) var gapOpen = false
-            /// True while ``closeGap()``'s 0.3s animation is in flight. The enlarged gap
-            /// inset is deliberately left in place for its whole duration, so the scroll
-            /// view's top inset does not describe the baseline during this window and must
-            /// not be mistaken for it.
-            private(set) var isClosingGap = false
+            private var gapPhase = GapPhase.closed
+            var gapOpen: Bool {
+                if case .open = gapPhase { return true }
+                return false
+            }
+
+            /// The enlarged inset remains in place while the closing animation runs.
+            var isClosingGap: Bool {
+                if case .closing = gapPhase { return true }
+                return false
+            }
             /// Tracks the refresh flag across `updateNSView` calls so the gap closes on
             /// the refresh-finished edge.
             var wasRefreshing = false
@@ -590,15 +606,7 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             /// drag. (The release *decision* is made on the instantaneous value, so that
             /// deliberately dragging back to the top cancels the gesture.)
             private var peakOverscroll: CGFloat = 0
-            /// True only between `willStartLiveScroll` and `didEndLiveScroll`, i.e. while
-            /// the user is actively scrolling. Bounds changes also fire during launch and
-            /// programmatic layout, when the flipped clip view's origin can briefly dip
-            /// negative as the list settles - gating the pull on a live scroll keeps the
-            /// indicator from appearing on its own at launch.
-            private var isLiveScrolling = false
-            /// True while the primary mouse button is down during a content drag that does
-            /// not emit live-scroll notifications (common with mouse pulls).
-            private var isMousePulling = false
+            private var gesture = PullGesture.idle
             private var mouseUpMonitor: Any?
 
             /// Bounded connect retries while waiting for a `List` to materialize its
@@ -610,7 +618,8 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             private(set) var didScheduleConnectRetry = false
             /// True between an armed release and `setRefreshing(true)` (or the hand-off
             /// fallback). Exposed so tests can assert the fallback path.
-            private(set) var awaitingRefreshHandoff = false
+            private var refreshHandoff: UUID?
+            var awaitingRefreshHandoff: Bool { refreshHandoff != nil }
 
             func connect(from view: NSView) {
                 guard let candidate = PullScrollViewLocator.scrollView(near: view) else {
@@ -733,12 +742,10 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
                 originalDocumentHeight = nil
                 overscroll = 0
                 peakOverscroll = 0
-                gapOpen = false
-                isClosingGap = false
-                awaitingRefreshHandoff = false
+                gapPhase = .closed
+                refreshHandoff = nil
                 wasRefreshing = false
-                isLiveScrolling = false
-                isMousePulling = false
+                gesture = .idle
             }
 
             private func setPull(_ value: CGFloat) {
@@ -752,7 +759,7 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
                     indicatorHost.reposition(in: scrollView, refreshGap: refreshGap)
                 }
                 announce(value ? PullRefreshAccessibility.refreshing : PullRefreshAccessibility.refreshComplete)
-                awaitingRefreshHandoff = false
+                refreshHandoff = nil
                 indicatorHost.setRefreshing(value)
             }
 
@@ -769,10 +776,8 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             }
 
             @objc private func liveScrollStarted() {
-                isLiveScrolling = true
-                // A prior mouse-down arming must not outlive a live-scroll gesture, or
-                // mouse-up would finish the pull a second time.
-                isMousePulling = false
+                // A live scroll replaces any prior mouse drag.
+                gesture = .liveScroll
                 overscroll = 0
                 peakOverscroll = 0
                 // Capture the resting top inset (e.g. under a title bar) at the start of
@@ -794,12 +799,12 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
                 // Mouse-down alone is not enough: layout passes also move bounds while the
                 // button is held. Arm only once the clip has actually over-scrolled.
                 let mouseDown = NSEvent.pressedMouseButtons & (1 << 0) != 0
-                if mouseDown, !isLiveScrolling, !isMousePulling, !wasRefreshing {
+                if mouseDown, gesture == .idle, !wasRefreshing {
                     if mouseArmingProbe(in: scrollView) > 0 {
                         beginMousePull()
                     }
                 }
-                guard isLiveScrolling || isMousePulling else { return }
+                guard gesture != .idle else { return }
 
                 // A `List` uses a flipped clip view, so the visible origin dips below
                 // zero as the content rubber-bands past the top edge. Subtract the
@@ -871,7 +876,7 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
 
             /// Arms a mouse-driven pull: reset peak tracking and re-capture baseline.
             private func beginMousePull() {
-                isMousePulling = true
+                gesture = .mouse
                 overscroll = 0
                 peakOverscroll = 0
                 if !gapOpen, !isClosingGap, let scrollView {
@@ -889,13 +894,8 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             }
 
             private func finishPullGesture(fromLiveScroll: Bool) {
-                if fromLiveScroll {
-                    isLiveScrolling = false
-                    isMousePulling = false
-                } else {
-                    guard isMousePulling else { return }
-                    isMousePulling = false
-                }
+                guard fromLiveScroll || gesture == .mouse else { return }
+                gesture = .idle
                 let shouldTrigger = overscroll >= releaseArmingOverscroll
                 overscroll = 0
                 peakOverscroll = 0
@@ -912,9 +912,10 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
                     // only flips once `setRefreshing(true)` arrives via `updateNSView`, and
                     // zeroing the pull before then renders the indicator at opacity 0 for
                     // those frames, blinking it out exactly where it should come alive.
-                    awaitingRefreshHandoff = true
+                    let handoff = UUID()
+                    refreshHandoff = handoff
                     onTrigger()
-                    scheduleHandoffFallback()
+                    scheduleHandoffFallback(handoff)
                 } else {
                     setPull(0)
                     if !currentRefreshing, !wasRefreshing {
@@ -927,11 +928,11 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             /// refresh finished before SwiftUI could round-trip the flag, or the trigger
             /// was swallowed because one was already in flight. Without this the indicator
             /// would sit on screen spinning with nothing behind it.
-            private func scheduleHandoffFallback() {
+            private func scheduleHandoffFallback(_ handoff: UUID) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self, self.awaitingRefreshHandoff else { return }
-                    self.awaitingRefreshHandoff = false
-                    guard !self.currentRefreshing, !self.isLiveScrolling else { return }
+                    guard let self, self.refreshHandoff == handoff else { return }
+                    self.refreshHandoff = nil
+                    guard !self.currentRefreshing, self.gesture != .liveScroll else { return }
                     self.setPull(0)
                 }
             }
@@ -969,7 +970,7 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             private func openGap() {
                 guard let scrollView, !gapOpen else { return }
 
-                gapOpen = true
+                gapPhase = .open
                 scrollView.automaticallyAdjustsContentInsets = false
                 scrollView.contentInsets.top = baselineTopInset + refreshGap
             }
@@ -1004,8 +1005,8 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
             func closeGap() {
                 guard let scrollView, gapOpen else { return }
 
-                gapOpen = false
-                isClosingGap = true
+                let closing = UUID()
+                gapPhase = .closing(closing)
                 // Capture the baseline now, while it is still known to be the baseline.
                 // Re-reading `self.baselineTopInset` in the completion handler instead
                 // reads it 300ms later, by which time a scroll started during the
@@ -1027,15 +1028,11 @@ func sanitizedPullDistance(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
                     scrollView.reflectScrolledClipView(clip)
                 } completionHandler: { [weak self] in
                     Task { @MainActor in
-                        guard let self, self.connectionGeneration == generation else { return }
-
-                        self.isClosingGap = false
-                        guard let scrollView = self.scrollView else { return }
-
-                        // A fresh pull may have re-opened the gap while this animation ran,
-                        // in which case the enlarged inset it just installed is the current
-                        // truth and must be left alone.
-                        guard !self.gapOpen else { return }
+                        guard let self, self.connectionGeneration == generation,
+                              case let .closing(activeClose) = self.gapPhase, activeClose == closing,
+                              let scrollView = self.scrollView
+                        else { return }
+                        self.gapPhase = .closed
 
                         // The content has arrived at the resting top; removing the gap
                         // inset now doesn't shift it further (position tracks the origin,
